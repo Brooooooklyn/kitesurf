@@ -7,6 +7,11 @@
 const encoder = new TextEncoder();
 
 const isHighSurrogate = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
+const isUtf8Continuation = (byte: number) => (byte & 0xc0) === 0x80;
+
+// Shared scratch buffer for non-reentrant calls so repeated scans avoid 96 KiB allocations.
+let scratchBuffer: Uint8Array | null = null;
+let scratchInUse = false;
 
 /**
  * Calls `onChunk` with `text` as UTF-8, `chunkUnits` at a time, in one reused buffer that is valid
@@ -17,13 +22,48 @@ export function forEachUtf8Chunk(
   chunkUnits: number,
   onChunk: (bytes: Uint8Array) => void,
 ): void {
+  if (text.length === 0) return;
   const units = Math.max(2, Math.floor(chunkUnits));
   // Each UTF-16 unit encodes to at most three bytes.
-  const buffer = new Uint8Array(units * 3);
-  for (let start = 0; start < text.length;) {
-    const end = chunkEndAt(text, start, units);
-    const { written } = encoder.encodeInto(text.slice(start, end), buffer);
-    onChunk(buffer.subarray(0, written));
+  const needed = units * 3;
+  const borrowed = !scratchInUse;
+  let buffer: Uint8Array;
+  if (borrowed) {
+    if (!scratchBuffer || scratchBuffer.byteLength < needed) {
+      scratchBuffer = new Uint8Array(needed);
+    }
+    buffer = scratchBuffer;
+  } else {
+    buffer = new Uint8Array(needed);
+  }
+  try {
+    if (borrowed) scratchInUse = true;
+    for (let start = 0; start < text.length;) {
+      const end = chunkEndAt(text, start, units);
+      const { written } = encoder.encodeInto(text.slice(start, end), buffer);
+      onChunk(buffer.subarray(0, written));
+      start = end;
+    }
+  } finally {
+    if (borrowed) scratchInUse = false;
+  }
+}
+
+/**
+ * Calls `onChunk` with zero-copy `Uint8Array` views of `bytes`, up to `chunkBytes` at a time,
+ * never splitting a valid multi-byte UTF-8 sequence across chunks.
+ */
+export function forEachUtf8ByteChunk(
+  bytes: Uint8Array,
+  chunkBytes: number,
+  onChunk: (chunk: Uint8Array) => void,
+): void {
+  if (bytes.byteLength === 0) return;
+  // At least 4 bytes so backing up past a 4-byte UTF-8 sequence always advances past `start`.
+  const step = Math.max(4, Math.floor(chunkBytes));
+  for (let start = 0; start < bytes.byteLength;) {
+    const end = byteChunkEndAt(bytes, start, step);
+    onChunk(bytes.subarray(start, end));
     start = end;
   }
 }
@@ -33,4 +73,19 @@ function chunkEndAt(text: string, start: number, units: number): number {
   const end = Math.min(start + units, text.length);
   // A surrogate pair split across chunks would encode as two replacement characters.
   return end < text.length && isHighSurrogate(text.charCodeAt(end - 1)) ? end - 1 : end;
+}
+
+function byteChunkEndAt(bytes: Uint8Array, start: number, step: number): number {
+  const rawEnd = Math.min(start + step, bytes.byteLength);
+  if (rawEnd >= bytes.byteLength) return rawEnd;
+  let end = rawEnd;
+  // A valid UTF-8 sequence has at most 3 continuation bytes after its lead byte.
+  for (let backed = 0; backed < 3 && end > start; backed += 1) {
+    const byte = bytes[end];
+    if (byte === undefined || !isUtf8Continuation(byte)) break;
+    end -= 1;
+  }
+  const boundary = bytes[end];
+  // If `bytes[end]` is still a continuation byte, `bytes[rawEnd]` is an orphan; cut at `rawEnd`.
+  return end > start && boundary !== undefined && !isUtf8Continuation(boundary) ? end : rawEnd;
 }

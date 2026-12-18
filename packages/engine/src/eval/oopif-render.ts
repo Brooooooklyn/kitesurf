@@ -24,7 +24,11 @@ import type { FontProfile } from "../cdp/font-profile.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
 import { stubQueryDom } from "../cdp/page-session.ts";
 import { disposeStub } from "../cdp/page-script-generation.ts";
-import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import {
+  navigateSourceFromScan,
+  navigateSourceOf,
+  type NavigateSourceScan,
+} from "@kitesurf/page-script/source-scan";
 import { walkRedirects } from "./redirect-walk.ts";
 import {
   documentKind,
@@ -96,6 +100,7 @@ export interface PrespawnedFrame {
   // The terminal document's policy; the frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
+  source?: NavigateSourceScan | undefined;
   warmup: Promise<void>;
 }
 
@@ -375,9 +380,11 @@ export async function prespawnFrameIsolate(
 
   let metaCsp: string[];
   let modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
+  let source: NavigateSourceScan | undefined;
   try {
     const scan = scanDocument(html);
     metaCsp = scan.metaCsp;
+    source = scan.source;
     modulePreloadPins = modulePreloadSeeds(
       scan.modulePreloads,
       documentBaseUrl(finalUrl, scan.baseHref),
@@ -429,6 +436,7 @@ export async function prespawnFrameIsolate(
     contentType: docKind === "html" ? contentType : "",
     scriptPolicy,
     modulePreloadPins,
+    source,
     warmup,
   };
 }
@@ -441,7 +449,8 @@ export async function navigatePrespawnedFrame(
   try {
     await pre.warmup;
     const viewport = frameViewport(args.viewport);
-    await stub.navigate(navigateSourceOf(html), finalUrl, {
+    const source = pre.source ? navigateSourceFromScan(html, pre.source) : navigateSourceOf(html);
+    await stub.navigate(source, finalUrl, {
       connectionId: args.connectionId,
       mainFrameId: args.frameId,
       cookieKey: args.cookieKey ?? "",

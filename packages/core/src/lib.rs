@@ -106,6 +106,23 @@ impl SeededVersions {
         seeded
     }
 
+    fn dense_first(len: usize) -> Self {
+        let words = len.div_ceil(32);
+        let mut live = vec![u32::MAX; words];
+        let rem = len % 32;
+        if rem != 0 {
+            if let Some(last) = live.last_mut() {
+                *last = (1u32 << rem) - 1;
+            }
+        }
+        Self {
+            len,
+            live: live.into_boxed_slice(),
+            has_other: vec![0u32; words].into_boxed_slice(),
+            other: HandleMap::default(),
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -168,18 +185,23 @@ impl NodeHandleMap {
     fn seeded(doc: &BaseDocument) -> Self {
         let root = doc.root_node().id();
         assert_eq!(slot_of(root), 1, "the document root must be handle 0");
-        let slots = doc
-            .tree()
-            .iter()
-            .map(|(id, _)| slot_of(id))
-            .max()
-            .unwrap_or(0);
-        let seeded_versions = SeededVersions::new(
-            slots,
-            doc.tree()
+        let (slots, seeded_versions) = if let Some(count) = doc.tree().dense_initial_count() {
+            (count, SeededVersions::dense_first(count))
+        } else {
+            let slots = doc
+                .tree()
                 .iter()
-                .map(|(id, _)| (slot_of(id) - 1, (id.as_u64() >> 32) as u32)),
-        );
+                .map(|(id, _)| slot_of(id))
+                .max()
+                .unwrap_or(0);
+            let versions = SeededVersions::new(
+                slots,
+                doc.tree()
+                    .iter()
+                    .map(|(id, _)| (slot_of(id) - 1, (id.as_u64() >> 32) as u32)),
+            );
+            (slots, versions)
+        };
         Self {
             next_external: u32::try_from(slots).expect("external node handle space exhausted"),
             seeded_versions,
@@ -507,6 +529,15 @@ static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
     )
 });
 
+fn configure_html_parser(config: &mut DocumentConfig, scripting: bool) {
+    if scripting {
+        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
+        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
+    } else {
+        config.html_parser_provider = Some(Arc::new(HtmlProvider));
+    }
+}
+
 /// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
 /// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -515,13 +546,138 @@ pub(crate) fn parse_html_document(
     mut config: DocumentConfig,
     scripting: bool,
 ) -> HtmlDocument {
-    if scripting {
-        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
-        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
-    } else {
-        config.html_parser_provider = Some(Arc::new(HtmlProvider));
-    }
+    configure_html_parser(&mut config, scripting);
     HtmlDocument::from_html_with_scripting(html, config, scripting)
+}
+
+fn parse_html_parts_deferred(
+    parts: &[&str],
+    mut config: DocumentConfig,
+    scripting: bool,
+) -> HtmlDocument {
+    configure_html_parser(&mut config, scripting);
+    HtmlDocument::from_html_parts_with_scripting_deferred(parts, config, scripting)
+}
+
+const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
+const DEFAULT_VIEWPORT_HEIGHT: u32 = 720;
+
+const UTF8_STRIDE_BYTES: usize = 64;
+const UTF8_MAX_TAIL_BYTES: usize = 3;
+const UTF8_CONT_MASK: u8 = 0xC0;
+const UTF8_CONT_TAG: u8 = 0x80;
+
+/// Whether every byte of a 64-byte stride is ASCII; wasm32 uses four SIMD128 lanes.
+#[inline]
+fn stride_all_ascii(stride: &[u8; UTF8_STRIDE_BYTES]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use crate::dom::source_scan::load_v128;
+        use core::arch::wasm32::{i8x16_bitmask, v128_or};
+
+        let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+            <&[u8; 16]>::try_from(&stride[0..16]),
+            <&[u8; 16]>::try_from(&stride[16..32]),
+            <&[u8; 16]>::try_from(&stride[32..48]),
+            <&[u8; 16]>::try_from(&stride[48..64]),
+        ) else {
+            return true;
+        };
+        let any = v128_or(
+            v128_or(load_v128(b0), load_v128(b1)),
+            v128_or(load_v128(b2), load_v128(b3)),
+        );
+        i8x16_bitmask(any) == 0
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        stride.iter().all(|&byte| byte < 0x80)
+    }
+}
+
+/// Bit `i` is set when byte `i` of the 64-byte stride is non-ASCII.
+#[inline]
+fn stride_high_mask(stride: &[u8; UTF8_STRIDE_BYTES]) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use crate::dom::source_scan::load_v128;
+        use core::arch::wasm32::i8x16_bitmask;
+
+        let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+            <&[u8; 16]>::try_from(&stride[0..16]),
+            <&[u8; 16]>::try_from(&stride[16..32]),
+            <&[u8; 16]>::try_from(&stride[32..48]),
+            <&[u8; 16]>::try_from(&stride[48..64]),
+        ) else {
+            return 0;
+        };
+        let lane_mask = |lane: &[u8; 16]| u64::from(i8x16_bitmask(load_v128(lane)));
+        lane_mask(b0) | (lane_mask(b1) << 16) | (lane_mask(b2) << 32) | (lane_mask(b3) << 48)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut mask = 0u64;
+        for (i, &byte) in stride.iter().enumerate() {
+            if byte >= 0x80 {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+}
+
+/// Validates `bytes` as UTF-8 using 64-byte wasm SIMD ASCII skips and `core::str::from_utf8` on
+/// coalesced non-ASCII spans, falling back to `String::from_utf8_lossy` on invalid UTF-8.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub(crate) fn simd_from_utf8_lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let len = bytes.len();
+    let mut rest = bytes;
+    let mut pos = 0usize;
+    while let Some((stride, next)) = rest.split_first_chunk::<UTF8_STRIDE_BYTES>() {
+        if stride_all_ascii(stride) {
+            rest = next;
+            pos += UTF8_STRIDE_BYTES;
+            continue;
+        }
+        let mask = stride_high_mask(stride);
+        let check_start = pos + mask.trailing_zeros() as usize;
+        let mut last = pos + (u64::BITS - mask.leading_zeros()) as usize;
+        let mut look = next;
+        let mut next_pos = pos + UTF8_STRIDE_BYTES;
+        while let Some((stride, after)) = look.split_first_chunk::<UTF8_STRIDE_BYTES>() {
+            if stride_all_ascii(stride) {
+                look = after;
+                next_pos += UTF8_STRIDE_BYTES;
+                break;
+            }
+            let mask = stride_high_mask(stride);
+            last = next_pos + (u64::BITS - mask.leading_zeros()) as usize;
+            look = after;
+            next_pos += UTF8_STRIDE_BYTES;
+        }
+        // A multi-byte char starting at the last high byte may continue past the stride.
+        let mut end = last;
+        let limit = end.saturating_add(UTF8_MAX_TAIL_BYTES).min(len);
+        while end < limit && (bytes[end] & UTF8_CONT_MASK) == UTF8_CONT_TAG {
+            end += 1;
+        }
+        if core::str::from_utf8(&bytes[check_start..end]).is_err() {
+            return String::from_utf8_lossy(bytes);
+        }
+        if end > next_pos {
+            look = look.get(end - next_pos..).unwrap_or_default();
+        }
+        rest = look;
+        pos = next_pos.max(end);
+    }
+    if core::str::from_utf8(rest).is_err() {
+        return String::from_utf8_lossy(bytes);
+    }
+    // SAFETY: Every byte in `bytes` is proven valid UTF-8: ASCII strides hold only bytes below
+    // 0x80, and each maximal run of non-ASCII strides is checked by `core::str::from_utf8` from
+    // its first high byte through its last (plus any continuation bytes past the stride); invalid
+    // input returns `String::from_utf8_lossy`. Bytes between checked spans are ASCII.
+    std::borrow::Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(bytes) })
 }
 
 static DARK_COLOR_SCHEME: AtomicBool = AtomicBool::new(false);
@@ -747,31 +903,20 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        Self::build_with(
-            html.len(),
-            base_url,
-            scripting,
-            viewport_w,
-            viewport_h,
-            |config| parse_html_document(html, config, scripting),
-        )
+        Self::build_parts(&[html], base_url, scripting, viewport_w, viewport_h)
     }
 
-    /// A handle for the document `parse` builds from the handle's configuration, out of a
-    /// source of `source_len` bytes.
-    #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    pub(crate) fn build_with(
-        source_len: usize,
+    fn document_config(
         base_url: &str,
-        scripting: bool,
         viewport_w: u32,
         viewport_h: u32,
-        parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
-    ) -> DomHandle {
+    ) -> (
+        DocumentConfig,
+        String,
+        Arc<crate::resources::net::KitesurfNetProvider>,
+    ) {
         crate::style::cssom::init_style_prefs();
         use blitz_traits::shell::Viewport;
-        let _ks_span =
-            tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
         let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
 
         let resolved_base = match url::Url::parse(base_url) {
@@ -792,7 +937,55 @@ impl DomHandle {
             dims_only_images: DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
             ..Default::default()
         };
-        let mut doc = parse(config);
+        (config, resolved_base, net_provider)
+    }
+
+    /// A handle for the document `parse` builds from the handle's configuration, out of a
+    /// source of `source_len` bytes.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub(crate) fn build_with(
+        source_len: usize,
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+        parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
+    ) -> DomHandle {
+        let _ks_span =
+            tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
+        let (config, resolved_base, net_provider) =
+            Self::document_config(base_url, viewport_w, viewport_h);
+        let doc = parse(config);
+        Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn parse_parts(
+        parts: &[&str],
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> (
+        HtmlDocument,
+        String,
+        Arc<crate::resources::net::KitesurfNetProvider>,
+    ) {
+        let html_bytes: usize = parts.iter().map(|s| s.len()).sum();
+        let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
+        let (config, resolved_base, net_provider) =
+            Self::document_config(base_url, viewport_w, viewport_h);
+        let doc = parse_html_parts_deferred(parts, config, scripting);
+        (doc, resolved_base, net_provider)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn finish_build_doc(
+        mut doc: HtmlDocument,
+        resolved_base: String,
+        net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+        scripting: bool,
+    ) -> DomHandle {
         doc.shrink_node_storage();
         if let Some(sheet) = tty_ua_sheet() {
             doc.add_user_agent_stylesheet(sheet);
@@ -840,26 +1033,28 @@ impl DomHandle {
         }
     }
 
-    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
-    /// flattening a document-sized JS string that lives until the next major GC.
-    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
-        Self::spliced(head, insert, tail, base_url, false, 1280, 720)
-    }
-
-    fn spliced(
-        head: &str,
-        insert: &str,
-        tail: &str,
+    fn build_parts(
+        parts: &[&str],
         base_url: &str,
         scripting: bool,
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        let mut html = String::with_capacity(head.len() + insert.len() + tail.len());
-        html.push_str(head);
-        html.push_str(insert);
-        html.push_str(tail);
-        Self::build(&html, base_url, scripting, viewport_w, viewport_h)
+        let (doc, resolved_base, net_provider) =
+            Self::parse_parts(parts, base_url, scripting, viewport_w, viewport_h);
+        Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
+    }
+
+    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
+    /// flattening a document-sized JS string that lives until the next major GC.
+    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
+        Self::build_parts(
+            &[head, insert, tail],
+            base_url,
+            false,
+            DEFAULT_VIEWPORT_WIDTH,
+            DEFAULT_VIEWPORT_HEIGHT,
+        )
     }
 
     /// Parse a UTF-8 document like [`DomHandle::new_spliced`], with `insert` at byte `insert_at`.
@@ -868,7 +1063,7 @@ impl DomHandle {
     /// match the real viewport during HTML parse instead of the 1280x720 fallback.
     #[wasm_bindgen(js_name = "newUtf8")]
     pub fn new_utf8(
-        source: &[u8],
+        source: Vec<u8>,
         insert_at: usize,
         insert: &str,
         base_url: &str,
@@ -889,7 +1084,7 @@ impl DomHandle {
     /// Like `newUtf8`, for a document whose scripts run (see [`DomHandle::scripted`]).
     #[wasm_bindgen(js_name = "scriptedUtf8")]
     pub fn scripted_utf8(
-        source: &[u8],
+        source: Vec<u8>,
         insert_at: usize,
         insert: &str,
         base_url: &str,
@@ -907,8 +1102,9 @@ impl DomHandle {
         )
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn from_utf8(
-        source: &[u8],
+        source: Vec<u8>,
         insert_at: usize,
         insert: &str,
         base_url: &str,
@@ -916,14 +1112,25 @@ impl DomHandle {
         viewport_width: Option<u32>,
         viewport_height: Option<u32>,
     ) -> DomHandle {
-        let vw = viewport_width.filter(|&w| w > 0).unwrap_or(1280);
-        let vh = viewport_height.filter(|&h| h > 0).unwrap_or(720);
-        let source = String::from_utf8_lossy(source);
-        if insert.is_empty() || insert_at > source.len() || !source.is_char_boundary(insert_at) {
-            return Self::build(&source, base_url, scripting, vw, vh);
-        }
-        let (head, tail) = source.split_at(insert_at);
-        Self::spliced(head, insert, tail, base_url, scripting, vw, vh)
+        let vw = viewport_width
+            .filter(|&w| w > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_WIDTH);
+        let vh = viewport_height
+            .filter(|&h| h > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
+        let (doc, resolved_base, net_provider) = {
+            let text = simd_from_utf8_lossy(&source);
+            if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
+                Self::parse_parts(&[&text], base_url, scripting, vw, vh)
+            } else {
+                let (head, tail) = text.split_at(insert_at);
+                Self::parse_parts(&[head, insert, tail], base_url, scripting, vw, vh)
+            }
+        };
+        // Release the owned UTF-8 input buffer before handle seeding so peak linear memory does
+        // not hold the raw HTML alongside the finished handle map.
+        drop(source);
+        Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
     }
 
     #[wasm_bindgen(js_name = "nodeCount")]
