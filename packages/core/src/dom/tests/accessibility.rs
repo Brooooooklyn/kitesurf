@@ -197,6 +197,30 @@ fn accessibility_radix_numbers_match_javascript_rounding() {
 }
 
 #[test]
+fn write_string_escapes_as_serde_json_does() {
+    let mut cases: Vec<String> = [
+        "",
+        "plain",
+        "\"",
+        "é\n漢\\😀",
+        "\n\nx\n",
+        "tail\u{7f}\u{80}\u{2028}",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    cases.extend(
+        (0..0x100)
+            .filter_map(char::from_u32)
+            .map(|ch| format!("a{ch}{ch}é{ch}")),
+    );
+    for case in cases {
+        let mut output = String::new();
+        write_string(&mut output, &case);
+        assert_eq!(output, serde_json::to_string(&case).unwrap(), "{case:?}");
+    }
+}
+
+#[test]
 fn accessibility_json_encoding_matches_javascript() {
     for (number, expected) in [
         (1e21, "1e+21"),
