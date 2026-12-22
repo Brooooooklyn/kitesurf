@@ -5,6 +5,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   MAX_PARSED_DECLARATIONS_PER_SHEET,
+  MAX_MATCH_PAIRS_PER_CALL,
   MAX_PARSED_RULES_PER_SHEET,
   cssDomain,
   syncStyleSheetsFromEnumeration,
@@ -22,19 +23,23 @@ import type { CdpParamsOf, CdpRequest, CdpResultOf, TargetState } from "../src/c
 import type { PageScriptStub } from "../src/eval/page-script.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import { testClient } from "./client-state.ts";
+import type { Protocol } from "devtools-protocol";
 
-type StubReplies = Partial<{ [M in QueryDomMethod]: QueryDomResult<M> }>;
+type StubReply<M extends QueryDomMethod> =
+  | QueryDomResult<M>
+  | ((args: QueryDomArgs<M>) => QueryDomResult<M>);
+type StubReplies = Partial<{ [M in QueryDomMethod]: StubReply<M> }>;
 
 function makeStub(replies: StubReplies, failure?: Error) {
   const stub = {
     async queryDom<M extends QueryDomMethod>(
       method: M,
-      _args: QueryDomArgs<M>,
+      args: QueryDomArgs<M>,
     ): Promise<QueryDomResult<M>> {
       if (failure) throw failure;
       const reply = replies[method];
       if (reply === undefined) throw new Error(`unexpected queryDom: ${method}`);
-      return reply;
+      return typeof reply === "function" ? reply(args) : reply;
     },
   };
   return stub as PageScriptStub;
@@ -52,6 +57,15 @@ function countCalls(replies: StubReplies, method: QueryDomMethod): () => number 
   });
   return () => calls;
 }
+
+// Every asked node matches these selector indices of every asked rule.
+const matchAll =
+  (selectors: number[]) =>
+  ({ nodeIds, selectorLists }: QueryDomArgs<"matchSelectorLists">) => ({
+    matches: selectorLists.flatMap((_, l) =>
+      nodeIds.flatMap((_, n) => selectors.flatMap((i) => [n, l, i])),
+    ),
+  });
 
 function makeTarget(stub: PageScriptStub): TargetState {
   return {
@@ -186,9 +200,9 @@ describe("CSS replies from the isolate", () => {
         },
       } as QueryDomResult<"parseStyleSheet">,
       // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- the reply imitates a stub where an array belongs.
-      matchSelectorList: {
+      matchSelectorLists: {
         matches: callable("matches"),
-      } as unknown as QueryDomResult<"matchSelectorList">,
+      } as unknown as QueryDomResult<"matchSelectorLists">,
       // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- the reply imitates a stub where an array belongs.
       getAncestorElementIds: {
         ancestorIds: callable("ancestors"),
@@ -241,7 +255,7 @@ describe("CSS.getMatchedStylesForNode source ranges", () => {
     const stub = makeStub({
       enumerateStyleSheets: { sheets: [{ ownerNodeId: 2, text }] },
       parseStyleSheet: { sheet: { rules } } as QueryDomResult<"parseStyleSheet">,
-      matchSelectorList: { matches: [0] } as QueryDomResult<"matchSelectorList">,
+      matchSelectorLists: matchAll([0]),
     });
     const target = makeTarget(stub);
     target.nextStyleSheetRev = new Map();
@@ -731,19 +745,146 @@ describe("CSS opaque stylesheet read bounds", () => {
   });
 });
 
+describe("CSS.getMatchedStylesForNode matching calls", () => {
+  type MatchArgs = QueryDomArgs<"matchSelectorLists">;
+
+  async function inspect(
+    selectors: string[],
+    ancestorIds: number[],
+    reply: (args: MatchArgs) => QueryDomResult<"matchSelectorLists">,
+  ) {
+    const asked: MatchArgs[] = [];
+    const rules = selectors.map((selector_text, i) => ({
+      selector_text,
+      declarations: [{ name: i % 2 === 0 ? "color" : "margin", value: "0" }],
+    }));
+    const stub = makeStub({
+      parseStyleSheet: { sheet: { rules } } as QueryDomResult<"parseStyleSheet">,
+      getAncestorElementIds: { ancestorIds },
+      matchSelectorLists: (args) => {
+        asked.push(args);
+        return reply(args);
+      },
+    });
+    const target = makeTarget(stub);
+    target.styleSheets.set("s", {
+      ownerNodeId: 2,
+      rev: 1,
+      text: selectors.map((sel) => `${sel}{color:red}`).join("\n"),
+      isInline: true,
+      sourceURL: "",
+      origin: "regular",
+      parsed: null,
+    });
+    const result = (await cssDomain.run(makeCtx(target), {
+      id: 1,
+      method: "CSS.getMatchedStylesForNode",
+      params: { nodeId: 5 },
+      sessionId: "s1",
+    } as CdpRequest)) as CdpResultOf<"CSS.getMatchedStylesForNode">;
+    const texts = (matches: Protocol.CSS.RuleMatch[] = []) =>
+      matches.map((m) => [m.rule.selectorList.text, m.matchingSelectors]);
+    return {
+      asked,
+      matched: texts(result.matchedCSSRules),
+      inherited: result.inherited?.map((e) => texts(e.matchedCSSRules)),
+    };
+  }
+
+  it("asks for every rule and node in two calls and keeps rule order", async () => {
+    // List by list, as the page answers, so ancestors interleave.
+    const { asked, matched, inherited } = await inspect(["a, b", "c", "d"], [4, 3], (args) =>
+      args.nodeIds.length === 1
+        ? { matches: [0, 0, 1, 0, 1, 0, 0, 2, 0] }
+        : { matches: [0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0] },
+    );
+    expect(asked).toEqual([
+      { nodeIds: [5], selectorLists: ["a, b", "c", "d"] },
+      { nodeIds: [4, 3], selectorLists: ["a, b", "d"] },
+    ]);
+    expect(matched).toEqual([
+      ["a, b", [1]],
+      ["c", [0]],
+      ["d", [0]],
+    ]);
+    expect(inherited).toEqual([
+      [
+        ["a, b", [0]],
+        ["d", [0]],
+      ],
+      [["a, b", [0, 1]]],
+    ]);
+  });
+
+  it("drops indices outside the request", async () => {
+    const nodesAndRules = [1, 0, 0, 0, 9, 0, -1, 0, 0, 0.5, 0, 0, 0, "0", 0, 0, 0, 1];
+    const selectors = [0, 0, 2, 0, 0, -1, 0, 0, NaN, 0, 0, 0.5, 0, 0, "0", 0, 0, 1];
+    for (const hostile of [nodesAndRules, selectors] as number[][]) {
+      const list = ["a, b", "c", "d", "e", "f"];
+      const { matched } = await inspect(list, [], () => ({ matches: hostile }));
+      expect(matched).toEqual([["a, b", [1]]]);
+    }
+  });
+
+  it("drops an index that would land on another node's pair", async () => {
+    // "b" is not inherited, so ancestors are asked about two rules. Unchecked, each of these reads
+    // as node 1 and rule 0.
+    for (const misplaced of [
+      [0, 2, 0],
+      [0.5, 1, 0],
+    ]) {
+      const { inherited } = await inspect(["a", "b", "c"], [4, 3], ({ nodeIds }) => ({
+        matches: nodeIds.length === 2 ? misplaced : [],
+      }));
+      expect(inherited).toEqual([[], []]);
+    }
+  });
+
+  it("does not ask about a rule too long for any reply", async () => {
+    const list = "*,".repeat(400_000) + "*";
+    const { asked, matched } = await inspect([list, "a"], [4], () => ({ matches: [0, 0, 0] }));
+    expect(asked.map((a) => a.selectorLists)).toEqual([["a"]]);
+    expect(matched).toEqual([["a", [0]]]);
+  });
+
+  it("counts each selector of a list against one call", async () => {
+    const list = Array.from({ length: 500 }, () => "*").join(",");
+    const nodes = Array.from({ length: 100 }, (_, i) => i + 10);
+    const { asked, inherited } = await inspect(
+      Array.from({ length: 40 }, () => list),
+      nodes,
+      // Every selector matches, which is the longest honest reply.
+      ({ nodeIds, selectorLists }) => ({
+        matches: selectorLists.flatMap((text, l) =>
+          nodeIds.flatMap((_, n) => text.split(",").flatMap((_selector, i) => [n, l, i])),
+        ),
+      }),
+    );
+    for (const { nodeIds, selectorLists } of asked) {
+      const pairs = nodeIds.length * selectorLists.length * 500;
+      expect(pairs).toBeLessThanOrEqual(MAX_MATCH_PAIRS_PER_CALL);
+    }
+    expect(inherited?.[0]?.length).toBeGreaterThan(0);
+  });
+});
+
 describe("CSS.getMatchedStylesForNode reply bounds", () => {
   type TestRule = {
     selector_text: string;
     declarations: Array<{ name: string; value: string }>;
   };
 
-  async function matchedRules(rules: TestRule[], matches: number[], ancestors: number) {
+  async function matchedRules(
+    rules: TestRule[],
+    matches: number[] | QueryDomResult<"matchSelectorLists">,
+    ancestors: number,
+  ) {
     const replies: StubReplies = {
       parseStyleSheet: { sheet: { rules } } as QueryDomResult<"parseStyleSheet">,
-      matchSelectorList: { matches },
+      matchSelectorLists: Array.isArray(matches) ? matchAll(matches) : matches,
       getAncestorElementIds: { ancestorIds: Array.from({ length: ancestors }, (_, i) => i + 1) },
     };
-    const calls = countCalls(replies, "matchSelectorList");
+    const calls = countCalls(replies, "matchSelectorLists");
     const target = makeTarget(makeStub(replies));
     target.styleSheets.set("s", {
       ownerNodeId: 2,
@@ -839,7 +980,7 @@ describe("CSS.getMatchedStylesForNode reply bounds", () => {
       const rules = Array.from({ length: MAX_PARSED_RULES_PER_SHEET + 1 }, () => rule);
       const stub = makeStub({
         parseStyleSheet: { sheet: { rules } } as QueryDomResult<"parseStyleSheet">,
-        matchSelectorList: { matches: [] } as QueryDomResult<"matchSelectorList">,
+        matchSelectorLists: { matches: [] },
       });
       const target = makeTarget(stub);
       for (const [id, ownerNodeId] of [
@@ -872,16 +1013,16 @@ describe("CSS.getMatchedStylesForNode reply bounds", () => {
   });
 
   it("skips a sparse match list before copying it", async () => {
-    // A reply array of length 8M with one real index costs ~100 ms per rule to iterate, so the
-    // budget must refuse it from the length alone instead of copying first.
+    // A reply array of length 8M with one real match costs ~100 ms to iterate, so the budget must
+    // refuse it from the length alone instead of copying first.
     const matches: number[] = new Array(8_000_000);
-    matches[0] = 0;
+    matches[0] = matches[1] = matches[2] = 0;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const start = performance.now();
     try {
       const { result } = await matchedRules(
         [{ selector_text: "a", declarations: [{ name: "color", value: "red" }] }],
-        matches,
+        { matches },
         0,
       );
       expect(result.matchedCSSRules).toEqual([]);

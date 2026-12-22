@@ -15,6 +15,7 @@ import {
   stubQueryDom,
   type PageSession,
   type QueryDomCarrier,
+  type SessionOps,
   type EnumeratedStyleSheet,
 } from "./page-session.ts";
 import { ensureTargetDom, releasedFallbackError } from "./dom-release.ts";
@@ -121,31 +122,14 @@ export const cssDomain = defineDomain("CSS", {
           inherited: [],
         } satisfies Protocol.CSS.GetMatchedStylesForNodeResponse;
       }
-      const matched: Protocol.CSS.RuleMatch[] = [];
       const budget: MatchBudget = {
         remaining: MAX_STYLESHEET_BYTES,
         warned: false,
       };
-      for (const [styleSheetId, entry] of target.styleSheets) {
-        const parsed = await getOrParseSheet(entry, ps);
-        if (!parsed) continue;
-        for (let ri = 0; ri < parsed.rules.length; ri++) {
-          const rule = parsed.rules[ri];
-          const rangeInfo = parsed.ranges[ri];
-          if (!rule || !rangeInfo) continue;
-          // No match could fit, so stop asking the page to evaluate selectors.
-          if (budget.remaining < MIN_MATCH_CHARGE) {
-            warnMatchBudget(budget);
-            break;
-          }
-          const matchResult = await session.call.matchSelectorList({
-            nodeId,
-            selectorListText: rule.selector_text,
-          });
-          addMatch(matched, budget, styleSheetId, entry, rule, rangeInfo, matchResult?.matches);
-        }
-      }
-      const inherited = await buildInheritedChain(target, ps, nodeId, budget);
+      const rules = await candidateRules(target, ps);
+      const match = session.call.matchSelectorLists;
+      const [matched = []] = await matchRules(match, [nodeId], rules, budget);
+      const inherited = await buildInheritedChain(ps, nodeId, rules, budget);
       return {
         matchedCSSRules: matched,
         pseudoElements: [],
@@ -1270,27 +1254,26 @@ function buildRuleMatch(
 }
 
 // A rule that matched nothing costs nothing, so a page-supplied selector list cannot exhaust the
-// budget. The charge is computed from the reply's length before its indices are copied: a sparse
-// array of length 8M iterates for ~100 ms per rule even though it holds one index.
+// budget.
 function addMatch(
   matched: Protocol.CSS.RuleMatch[],
   budget: MatchBudget,
-  styleSheetId: string,
-  entry: StyleSheetEntry,
-  rule: ParsedStyleSheet["rules"][number],
-  rangeInfo: ParsedStyleSheet["ranges"][number],
-  rawMatches: unknown,
+  { styleSheetId, entry, rule, rangeInfo }: CandidateRule,
+  matches: number[],
 ): void {
-  const matchCount = Array.isArray(rawMatches) ? rawMatches.length : 0;
-  if (matchCount === 0) return;
+  // Charged as one selector first, so a list too long for the budget is not split for every node.
+  if (matchCharge(styleSheetId, rule, 1, 1) > budget.remaining) {
+    warnMatchBudget(budget);
+    return;
+  }
   const selectorTexts = splitTopLevelCommas(rule.selector_text);
-  const charge = matchCharge(styleSheetId, rule, selectorTexts.length, matchCount);
+  const matchingSelectors = matches.filter((index) => isIndexBelow(index, selectorTexts.length));
+  if (matchingSelectors.length === 0) return;
+  const charge = matchCharge(styleSheetId, rule, selectorTexts.length, matchingSelectors.length);
   if (charge > budget.remaining) {
     warnMatchBudget(budget);
     return;
   }
-  const matchingSelectors = copyNumbers(rawMatches);
-  if (matchingSelectors.length === 0) return;
   budget.remaining -= charge;
   matched.push(
     buildRuleMatch(styleSheetId, rule, rangeInfo, selectorTexts, matchingSelectors, entry.origin),
@@ -1464,10 +1447,158 @@ function ruleHasInheritableDecl(rule: ParsedStyleSheet["rules"][number]): boolea
   return false;
 }
 
+interface CandidateRule {
+  styleSheetId: string;
+  entry: StyleSheetEntry;
+  rule: ParsedStyleSheet["rules"][number];
+  rangeInfo: ParsedStyleSheet["ranges"][number];
+}
+
+async function candidateRules(target: TargetState, ps: QueryDomCarrier): Promise<CandidateRule[]> {
+  const candidates: CandidateRule[] = [];
+  for (const [styleSheetId, entry] of target.styleSheets) {
+    const parsed = await getOrParseSheet(entry, ps);
+    if (!parsed) continue;
+    for (let i = 0; i < parsed.rules.length; i++) {
+      const rule = parsed.rules[i];
+      const rangeInfo = parsed.ranges[i];
+      if (rule && rangeInfo) candidates.push({ styleSheetId, entry, rule, rangeInfo });
+    }
+  }
+  return candidates;
+}
+
+// One call carries many rules and nodes, because a round trip per pair made inspecting one element
+// cost thousands. A pair is a selector and a node, so the caps bound one call's matching in the
+// page, the selector text it carries and the size of its reply.
+export const MAX_MATCH_PAIRS_PER_CALL = 16_384;
+const MAX_MATCH_TEXT_CHARS_PER_CALL = 1024 * 1024;
+
+interface RuleChunk {
+  rules: CandidateRule[];
+  /** At least the number of selectors in `rules`. */
+  selectors: number;
+}
+
+function chunkRules(rules: CandidateRule[]): RuleChunk[] {
+  const chunks: RuleChunk[] = [];
+  let chunk: RuleChunk | undefined;
+  let chars = 0;
+  for (const candidate of rules) {
+    const text = candidate.rule.selector_text;
+    const selectors = maxSelectorCount(text);
+    const full =
+      chunk === undefined ||
+      chunk.selectors + selectors > MAX_MATCH_PAIRS_PER_CALL ||
+      chars + text.length > MAX_MATCH_TEXT_CHARS_PER_CALL;
+    if (chunk === undefined || full) {
+      chunk = { rules: [], selectors: 0 };
+      chunks.push(chunk);
+      chars = 0;
+    }
+    chunk.rules.push(candidate);
+    chunk.selectors += selectors;
+    chars += text.length;
+  }
+  return chunks;
+}
+
+// Counts every comma, one inside `:is()` or a string too: splitting the list costs far more.
+function maxSelectorCount(text: string): number {
+  let count = 1;
+  for (let i = text.indexOf(","); i !== -1; i = text.indexOf(",", i + 1)) count++;
+  return count;
+}
+
+/** The matches of `rules` for each node, in node order and then rule order. */
+async function matchRules(
+  match: SessionOps["matchSelectorLists"],
+  nodeIds: number[],
+  rules: CandidateRule[],
+  budget: MatchBudget,
+): Promise<Protocol.CSS.RuleMatch[][]> {
+  const matched: Protocol.CSS.RuleMatch[][] = nodeIds.map(() => []);
+  // A rule longer than the whole budget is never sent, and its match indices alone could exceed
+  // what one RPC message holds, so the page is not asked about it.
+  const chunks = chunkRules(
+    rules.filter(
+      ({ styleSheetId, rule }) => matchCharge(styleSheetId, rule, 1, 1) <= MAX_STYLESHEET_BYTES,
+    ),
+  );
+  // Nodes share a call only when one call holds every rule, so the budget is still spent on one
+  // node's rules before the next node's.
+  const [only, second] = chunks;
+  const nodesPerCall =
+    only && !second ? Math.max(1, Math.floor(MAX_MATCH_PAIRS_PER_CALL / only.selectors)) : 1;
+  for (let first = 0; first < nodeIds.length; first += nodesPerCall) {
+    const nodes = nodeIds.slice(first, first + nodesPerCall);
+    for (const { rules: chunk, selectors } of chunks) {
+      // No match could fit, so stop asking the page to evaluate selectors.
+      if (budget.remaining < MIN_MATCH_CHARGE) {
+        warnMatchBudget(budget);
+        return matched;
+      }
+      const reply = await match({
+        nodeIds: nodes,
+        selectorLists: chunk.map(({ rule }) => rule.selector_text),
+      });
+      const selectorsByPair = groupMatches(
+        reply?.matches,
+        nodes.length,
+        chunk.length,
+        selectors,
+        budget,
+      );
+      for (const [n, nodeMatches] of matched.slice(first, first + nodes.length).entries()) {
+        chunk.forEach((candidate, r) => {
+          const selectors = selectorsByPair.get(n * chunk.length + r);
+          if (selectors) addMatch(nodeMatches, budget, candidate, selectors);
+        });
+      }
+    }
+  }
+  return matched;
+}
+
+// The reply is untrusted, so node and rule indices outside the request are dropped. One longer
+// than the request allows, or than could fit, is refused before it is read: a sparse array of
+// length 8M iterates for ~100 ms.
+function groupMatches(
+  raw: unknown,
+  nodeCount: number,
+  ruleCount: number,
+  maxSelectors: number,
+  budget: MatchBudget,
+): Map<number, number[]> {
+  const selectorsByPair = new Map<number, number[]>();
+  if (!Array.isArray(raw)) return selectorsByPair;
+  const fits = Math.max(MAX_MATCH_PAIRS_PER_CALL, budget.remaining / MATCH_INDEX_CHARGE);
+  if (raw.length > 3 * Math.min(nodeCount * maxSelectors, fits)) {
+    warnMatchBudget(budget);
+    return selectorsByPair;
+  }
+  for (let i = 0; i + 2 < raw.length; i += 3) {
+    const node: unknown = raw[i];
+    const rule: unknown = raw[i + 1];
+    const selector: unknown = raw[i + 2];
+    if (!isIndexBelow(node, nodeCount) || !isIndexBelow(rule, ruleCount)) continue;
+    if (typeof selector !== "number") continue;
+    const pair = node * ruleCount + rule;
+    const selectors = selectorsByPair.get(pair);
+    if (selectors) selectors.push(selector);
+    else selectorsByPair.set(pair, [selector]);
+  }
+  return selectorsByPair;
+}
+
+function isIndexBelow(value: unknown, count: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value < count;
+}
+
 async function buildInheritedChain(
-  target: TargetState,
   ps: QueryDomCarrier,
   startNodeId: number,
+  rules: CandidateRule[],
   budget: MatchBudget,
 ): Promise<Protocol.CSS.InheritedStyleEntry[]> {
   const ancestorIds: number[] = [];
@@ -1488,30 +1619,9 @@ async function buildInheritedChain(
   }
   if (ancestorIds.length === 0) return [];
 
-  const entries: Protocol.CSS.InheritedStyleEntry[] = [];
-  for (const ancestorId of ancestorIds) {
-    const matched: Protocol.CSS.RuleMatch[] = [];
-    for (const [styleSheetId, entry] of target.styleSheets) {
-      const parsed = await getOrParseSheet(entry, ps);
-      if (!parsed) continue;
-      for (let ri = 0; ri < parsed.rules.length; ri++) {
-        const rule = parsed.rules[ri];
-        const rangeInfo = parsed.ranges[ri];
-        if (!rule || !rangeInfo) continue;
-        if (!ruleHasInheritableDecl(rule)) continue;
-        // No match could fit, so stop asking the page to evaluate selectors.
-        if (budget.remaining < MIN_MATCH_CHARGE) {
-          warnMatchBudget(budget);
-          break;
-        }
-        const matchResult = await stubQueryDom(ps, "matchSelectorList", {
-          nodeId: ancestorId,
-          selectorListText: rule.selector_text,
-        });
-        addMatch(matched, budget, styleSheetId, entry, rule, rangeInfo, matchResult?.matches);
-      }
-    }
-    entries.push({ matchedCSSRules: matched });
-  }
-  return entries;
+  const inheritable = rules.filter(({ rule }) => ruleHasInheritableDecl(rule));
+  const match: SessionOps["matchSelectorLists"] = (args) =>
+    stubQueryDom(ps, "matchSelectorLists", args);
+  const matched = await matchRules(match, ancestorIds, inheritable, budget);
+  return matched.map((matchedCSSRules) => ({ matchedCSSRules }));
 }
