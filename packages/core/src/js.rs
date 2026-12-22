@@ -9,6 +9,7 @@ mod boa_counts;
 #[cfg(ks_boa_phases)]
 mod boa_phases;
 pub(crate) mod boa_array_iter;
+pub(crate) mod boa_envelope;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod boa_eval;
 #[cfg(target_arch = "wasm32")]

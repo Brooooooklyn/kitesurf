@@ -767,26 +767,10 @@ async fn drive_local(queue: &WasmJobQueue, context: &mut Context) {
     }
 }
 
-const ENVELOPE_BUILDER: &str = r#"(function(){
-  var v = globalThis.__ks_r, t = typeof v;
-  if (t === "function") return JSON.stringify({k:"fn",d:(""+v).slice(0,300)});
-  if (t === "symbol") return JSON.stringify({k:"sym",d:(""+v)});
-  if (t === "bigint") return JSON.stringify({k:"big",v:(""+v)});
-  if (t === "undefined") return '{"k":"undef"}';
-  var vj, vt; try {
-    vj = JSON.stringify(v);
-    if (typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object String]") vt = "stringobject";
-    else if (t === "string") vt = "string";
-  } catch(e){ return JSON.stringify({k:"obj",d:(""+v).slice(0,300)}); }
-  if (vj === undefined) return '{"k":"undef"}';
-  return JSON.stringify({k:"val",j:vj,t:vt});
-})()"#;
-
 #[inline(never)]
 fn throw_env(message: &str, name: &str) -> JsValue {
-    JsValue::from_str(
-        &serde_json::json!({ "k": "throw", "message": message, "name": name }).to_string(),
-    )
+    let record = serde_json::json!({ "k": "throw", "message": message, "name": name });
+    JsValue::from_str(&format!("!{record}"))
 }
 
 #[inline(never)]
@@ -1837,18 +1821,16 @@ fn cdp_throw(e: &boa_engine::JsError, ctx: &mut Context) -> JsValue {
 
 #[inline(never)]
 fn build_envelope(value: BoaValue, ctx: &mut Context) -> JsValue {
-    if ctx
-        .register_global_property(js_string!("__ks_r"), value, Attribute::all())
-        .is_err()
-    {
-        return throw_env("register __ks_r failed", "Error");
+    // V8 serializes its own object: Boa's stringify would cross the bridge for every property.
+    let handle = value
+        .as_object()
+        .and_then(|object| crate::js::boa_bridge::bridged_v8_handle(&object, ctx));
+    if let Some(envelope) = handle.and_then(|h| crate::js::boa_bridge::v8_envelope(h, ctx)) {
+        return envelope;
     }
-    match ctx.eval_bytes(ENVELOPE_BUILDER.as_bytes(), None) {
-        Ok(v) => v
-            .as_string()
-            .map(|s| crate::js::boa_bridge::boa_units_to_v8(&s))
-            .unwrap_or_else(|| throw_env("envelope not a string", "Error")),
-        Err(e) => throw_env(&format!("envelope build: {e}"), "Error"),
+    match crate::js::boa_envelope::envelope_text(value, ctx) {
+        Ok(text) => crate::js::boa_bridge::boa_units_to_v8(&text),
+        Err(message) => throw_env(&message, "Error"),
     }
 }
 

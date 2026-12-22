@@ -7,6 +7,10 @@
 import { mintHandle } from "./handles.ts";
 import type { PackedException, PackedResult, PackedResultType } from "@kitesurf/jsrpc-types/shared";
 
+// Taken before a page script runs, because the page can replace them.
+const nativeJsonParse = JSON.parse;
+const nativeJsonStringify = JSON.stringify;
+
 export type ClassifyTag =
   | "null"
   | "undefined"
@@ -116,7 +120,7 @@ export function packResult(
     sub === "null" ||
     sub === "undefined";
   const wantValue = isPrimitive || returnByValue;
-  let serialized: unknown;
+  let valueJson: string | undefined;
   let serializationError: string | null = null;
   if (wantValue) {
     try {
@@ -126,7 +130,7 @@ export function packResult(
         if (--budgetLeft < 0) throw SERIALIZATION_BUDGET_EXCEEDED;
         return inner(key, val);
       };
-      serialized = JSON.parse(JSON.stringify(value, replacer));
+      valueJson = nativeJsonStringify(value, replacer);
     } catch (err) {
       serializationError =
         err === SERIALIZATION_BUDGET_EXCEEDED
@@ -151,10 +155,90 @@ export function packResult(
     subtype,
     className,
     description: describe(value),
-    valueJson: serialized === undefined ? undefined : JSON.stringify(serialized),
+    valueJson,
     serializationError,
     objectId,
   };
+}
+
+// The JSON text of a value has the same first character whatever the value holds.
+function jsonTextType(text: string): Pick<PackedResult, "type" | "subtype" | "className"> {
+  switch (text[0]) {
+    case "{":
+      return { type: "object", subtype: undefined, className: "Object" };
+    case "[":
+      return { type: "object", subtype: "array", className: "Array" };
+    case "n":
+      return { type: "object", subtype: "null", className: undefined };
+    case '"':
+      return { type: "string", subtype: undefined, className: undefined };
+    case "t":
+    case "f":
+      return { type: "boolean", subtype: undefined, className: undefined };
+    default:
+      return { type: "number", subtype: undefined, className: undefined };
+  }
+}
+
+/** A reply whose value is JSON text Boa or V8 already wrote. The engine is what parses it. */
+function packJsonText(text: string): PackedResult {
+  const kind = jsonTextType(text);
+  let description = kind.className;
+  if (kind.subtype === "null") description = "null";
+  else if (kind.type === "number") description = `${+text}`;
+  return {
+    ok: true,
+    ...kind,
+    description,
+    valueJson: text,
+    serializationError: null,
+    objectId: undefined,
+  };
+}
+
+/** Packs what `ks_eval_cdp` answers: by value, JSON text or a record after `!`. */
+export function packBoaResult(
+  raw: unknown,
+  returnByValue: boolean,
+  frameId?: string,
+): PackedResult | PackedException {
+  if (!returnByValue) return packResult(raw, false, undefined, frameId);
+  if (typeof raw !== "string") return packResult(raw, true);
+  if (raw[0] !== "!") return packJsonText(raw);
+  let envelope: { k: string; v?: string; d?: string; message?: string; name?: string };
+  try {
+    envelope = nativeJsonParse(raw.slice(1));
+  } catch {
+    return packResult(raw, true);
+  }
+  switch (envelope.k) {
+    case "throw": {
+      const error = new Error(envelope.message || "boa error");
+      if (envelope.name) error.name = envelope.name;
+      return packException(error);
+    }
+    case "undef":
+      return packResult(undefined, true);
+    case "obj":
+      return packJsonText("null");
+    case "big":
+      try {
+        return packResult(BigInt(envelope.v as string), true);
+      } catch {
+        return packResult(envelope.v, true);
+      }
+    case "sym":
+      return packResult(Symbol(envelope.d || ""), true);
+    case "fn": {
+      const syntheticFunction = function boaFunction(): void {};
+      try {
+        syntheticFunction.toString = () => envelope.d || "function () { [boa] }";
+      } catch {}
+      return packResult(syntheticFunction, true);
+    }
+    default:
+      return packResult(null, true);
+  }
 }
 
 export function packException(err: unknown): PackedException {

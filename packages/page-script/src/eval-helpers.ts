@@ -4,7 +4,7 @@
 
 // Runs CDP expressions through the native probe or Boa fallback and packs the result.
 
-import { packException, packResult } from "./pack.ts";
+import { packBoaResult, packException, packResult } from "./pack.ts";
 import { ks_eval_cdp, ks_eval_cdp_in_frame } from "./wasm-glue.js";
 import type { EvalResult } from "@kitesurf/jsrpc-types/page-script";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
@@ -204,60 +204,6 @@ export interface RunExpressionOpts {
 }
 
 export type RunExpressionResult = EvalResult;
-
-export function packBoaResult(
-  raw: unknown,
-  returnByValue: boolean,
-  frameId?: string,
-): EvalResultBody {
-  if (!returnByValue) return packResult(raw, false, undefined, frameId);
-  let envelope: {
-    k: string;
-    j?: string;
-    v?: string;
-    d?: string;
-    message?: string;
-    name?: string;
-  };
-  try {
-    envelope = JSON.parse(String(raw));
-  } catch {
-    return packResult(raw, true);
-  }
-  switch (envelope.k) {
-    case "throw": {
-      const error = new Error(envelope.message || "boa error");
-      if (envelope.name) error.name = envelope.name;
-      return packException(error);
-    }
-    case "undef":
-      return packResult(undefined, true);
-    case "big":
-      try {
-        return packResult(BigInt(envelope.v as string), true);
-      } catch {
-        return packResult(envelope.v, true);
-      }
-    case "sym":
-      return packResult(Symbol(envelope.d || ""), true);
-    case "fn": {
-      const syntheticFunction = function boaFunction(): void {};
-      try {
-        syntheticFunction.toString = () => envelope.d || "function () { [boa] }";
-      } catch {}
-      return packResult(syntheticFunction, true);
-    }
-    default: {
-      let value: unknown = null;
-      try {
-        value = JSON.parse(envelope.j as string);
-      } catch {
-        value = null;
-      }
-      return packResult(value, true);
-    }
-  }
-}
 
 export async function boaEvalFallback(
   expression: string,

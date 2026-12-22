@@ -1500,6 +1500,20 @@ pub(crate) fn get_v8(handle: u64) -> JsValue {
         .unwrap_or(JsValue::UNDEFINED)
 }
 
+/// The by-value reply for the V8 value behind `handle`, as `boa_envelope` writes one. None leaves
+/// the value to Boa.
+#[inline(never)]
+pub(crate) fn v8_envelope(handle: u64, ctx: &mut Context) -> Option<JsValue> {
+    let value = get_v8(handle);
+    // Cloned, because a getter is page code and may add a proxy to the map.
+    let boa_objects = OUR_V8.with(|c| c.borrow_mut().get_or_insert_with(WeakMap::new).clone());
+    with_v8(ctx, || {
+        with_bridge_helper(|helper| helper.envelope(&boa_objects, &value))
+    })?
+    .ok()
+    .filter(JsValue::is_string)
+}
+
 pub(crate) fn replace_v8_value(handle: u64, value: JsValue) -> bool {
     V8.with(|t| t.borrow_mut().replace(handle, value)).is_some()
 }
@@ -5340,6 +5354,13 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = wmSet)]
     fn wm_set(this: &BridgeHelper, map: &WeakMap, key: &Object, val: f64);
+
+    #[wasm_bindgen(method, js_name = envelope, catch)]
+    fn envelope(
+        this: &BridgeHelper,
+        boa_objects: &WeakMap,
+        value: &JsValue,
+    ) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(method, js_name = call0, catch)]
     fn call0(this: &BridgeHelper, f: &Function, this_arg: &JsValue) -> Result<JsValue, JsValue>;

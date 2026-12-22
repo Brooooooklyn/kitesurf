@@ -294,6 +294,9 @@ export interface KitesurfInternals {
     // The matching write: the number crosses as a raw f64 argument, so a store allocates no
     // boxed value and returns no second externref for the map.
     wmSet(map: WeakMap<object, number>, key: object, val: number): void;
+    // The by-value reply for a page value, as packBoaResult reads one: JSON text, or a record
+    // after `!`. Null for a value that holds one of boaObjects, or is a kind Boa must answer.
+    envelope(boaObjects: WeakMap<object, number>, value: unknown): string | null;
   };
   // A baked module's V8 namespace, so boa reuses it instead of fetching. A JSON request only
   // resolves a record the navigate baked as JSON; anything else falls through to the gate.
