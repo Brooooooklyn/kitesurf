@@ -161,7 +161,6 @@ import {
   findAnchorUnderPoint,
   findFocusableAncestor,
   findSvgAnchorAtPoint,
-  packBoaResult,
   runExpression,
 } from "./eval-helpers.ts";
 import { installFetchShim, pageOriginFromUrl } from "./fetch-shim.ts";
@@ -367,7 +366,7 @@ ksInternals.demandFontOutlines = (): Promise<void> | null => {
   if (fontLoaderMode() !== "lazy") return null;
   return upgradeToFullFonts();
 };
-import { packException, packResult } from "./pack.ts";
+import { packBoaResult, packException, packResult } from "./pack.ts";
 import {
   dispatchLifecycle,
   extractScripts,

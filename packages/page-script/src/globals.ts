@@ -718,6 +718,8 @@ export function installGlobals(
       key: object,
       val: number,
     ) => WeakMap<object, number>;
+    const nativeStringify = JSON.stringify;
+    const metBoaObject = {};
     ksInternals.bridgeHelper = Object.freeze({
       kind(v: unknown): number {
         if (v === undefined) return 0;
@@ -760,6 +762,22 @@ export function installGlobals(
       },
       wmSet(map: WeakMap<object, number>, key: object, val: number): void {
         wmProtoSet(map, key, val);
+      },
+      envelope(boaObjects: WeakMap<object, number>, value: unknown): string | null {
+        if (typeof value === "bigint") return `!{"k":"big","v":"${value}"}`;
+        if (typeof value !== "object" || value === null) return null;
+        // V8 sees a Boa object without its BigInts, its throws and its Proxy traps. Only this
+        // stringify calls the replacer, so the throw that stops it never reaches page code.
+        const stopAtBoaObject = (_key: string, val: unknown): unknown => {
+          const isObject = typeof val === "object" && val !== null;
+          if (isObject && wmProtoGet(boaObjects, val) !== undefined) throw metBoaObject;
+          return val;
+        };
+        try {
+          return nativeStringify(value, stopAtBoaObject) ?? '!{"k":"undef"}';
+        } catch (error) {
+          return error === metBoaObject ? null : '!{"k":"obj"}';
+        }
       },
     });
   }
