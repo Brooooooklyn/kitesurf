@@ -103,14 +103,15 @@ async function readOuterHtml(result: QueryDomResult<"getOuterHTML">): Promise<Ou
 }
 
 /**
- * Feeds `stream` to `onPiece` as UTF-8 and returns how many bytes it carried. Only a complete
- * read flushes the decoder: a truncated stream may end mid-character.
+ * Feeds `stream` to `onPiece` as UTF-8 and returns how many bytes it carried. A read short of
+ * `byteLength` may end mid-character, so it does not flush the decoder unless that is a limit.
  */
-async function readJsonChunks(
+export async function readJsonChunks(
   stream: ReadableStream<Uint8Array>,
   byteLength: number,
   label: string,
   onPiece: (piece: string) => void,
+  isLimit = false,
 ): Promise<number> {
   // Same decoder options as the wasm-bindgen string return this replaced, so output is identical.
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
@@ -133,7 +134,7 @@ async function readJsonChunks(
   } finally {
     reader.releaseLock();
   }
-  if (filled === byteLength) onPiece(decoder.decode());
+  if (isLimit || filled === byteLength) onPiece(decoder.decode());
   return filled;
 }
 

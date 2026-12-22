@@ -220,7 +220,10 @@ export interface QueryDomMethods {
   // CDP `depth` (-1 for all) and `pierce`; without them the whole tree, shadow roots included.
   getDocument: {
     args: ReadStampArgs & SubtreeArgs;
-    result: Partial<Protocol.DOM.GetDocumentResponse> & {
+    // The root node as UTF-8 JSON: an object per node cost most of a whole-tree read. A stream
+    // when too long for one RPC message; absent when the document could not be read.
+    result: {
+      json?: Uint8Array | ReadableStream<Uint8Array>;
       readStamp?: ReadStamp;
       budgetError?: SubtreeBudgetError;
     };

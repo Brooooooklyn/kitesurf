@@ -5,7 +5,7 @@
 #![cfg(test)]
 
 use crate::dom::cdp::{
-    check_subtree_budget, describe_node, subtree_size, Subtree, SUBTREE_BUDGET_BYTES,
+    check_subtree_budget, describe_node, document_json, subtree_size, Subtree, SUBTREE_BUDGET_BYTES,
 };
 use crate::DomHandle;
 use serde_json::Value;
@@ -322,4 +322,99 @@ fn subtree_counts_wide_nested_siblings() {
     );
     let main = find(find(find(&described, "HTML"), "BODY"), "MAIN");
     assert_eq!(main["children"].as_array().unwrap().len(), 10_000);
+}
+
+const MIXED_HTML: &str =
+    "<!DOCTYPE html><!--marker--><html xmlns=\"http://www.w3.org/1999/xhtml\">\
+    <head><title>t</title></head><body data-q='a\"b\\c'><!--marker--><!--kept-->\
+    <div id=\"open\"><span>light</span></div><div id=\"closed\"><b>x</b><b>y</b></div>\
+    <p>\u{1}\t\n\r\u{c}é漢😀\u{2028}</p><template><i>in</i></template><!--marker--></body></html>";
+
+fn mixed_dom() -> DomHandle {
+    let dom = DomHandle::new(MIXED_HTML, "https://test.example/\"q\"");
+    for (selector, mode) in [("#open", "open"), ("#closed", "closed")] {
+        let host = node_id(&dom, selector);
+        let root = u32::try_from(dom.attach_shadow(host, mode)).expect("shadow root");
+        let outer = dom.create_element("section");
+        assert!(dom.append_child_node(root, outer));
+        for _ in 0..2 {
+            assert!(dom.append_child_node(outer, dom.create_element("i")));
+        }
+    }
+    let body = node_id(&dom, "body");
+    let link = dom.create_element_ns("http://www.w3.org/2000/svg", "s:use");
+    dom.set_attribute_ns(link, "http://www.w3.org/1999/xlink", "xlink:href", "#a");
+    dom.set_attribute_ns(link, "http://www.w3.org/2000/xmlns/", "xmlns", "u");
+    assert!(dom.append_child_node(body, link));
+    dom
+}
+
+fn written(dom: &DomHandle, hidden: &str, subtree: Subtree) -> String {
+    let doc = dom.doc.borrow();
+    let mut handles = dom.node_handles.borrow_mut();
+    let json = document_json(&doc, &dom.base_url, hidden, subtree, &mut handles);
+    String::from_utf8(json).expect("UTF-8")
+}
+
+/// What the page's object path does to a description before a client sees it.
+fn sanitize(node: &mut Value, hidden: &str) {
+    let record = node.as_object_mut().expect("a node");
+    record.remove("attributeNamespaces");
+    if let Some(children) = record.get_mut("children").and_then(Value::as_array_mut) {
+        let before = children.len();
+        children.retain(|c| hidden.is_empty() || c["nodeType"] != 8 || c["nodeValue"] != hidden);
+        let after = children.len();
+        children.iter_mut().for_each(|c| sanitize(c, hidden));
+        if after != before {
+            record.insert("childNodeCount".to_string(), after.into());
+        }
+    }
+    if let Some(roots) = record.get_mut("shadowRoots").and_then(Value::as_array_mut) {
+        roots.iter_mut().for_each(|root| sanitize(root, hidden));
+    }
+}
+
+#[test]
+fn document_json_matches_the_described_tree() {
+    let dom = mixed_dom();
+    for hidden in ["", "marker", "absent"] {
+        for depth in -1..=4 {
+            for pierce in [false, true] {
+                let subtree = Subtree { depth, pierce };
+                let id = dom.doc.borrow().root_node().id();
+                let mut expected = {
+                    let doc = dom.doc.borrow();
+                    let mut handles = dom.node_handles.borrow_mut();
+                    let node = describe_node(&doc, id, &dom.base_url, Some(subtree), &mut handles);
+                    serde_json::to_value(node.expect("described")).expect("serializes")
+                };
+                sanitize(&mut expected, hidden);
+                let json = written(&dom, hidden, subtree);
+                let actual: Value = serde_json::from_str(&json).expect("valid JSON");
+                assert_eq!(
+                    actual, expected,
+                    "hidden {hidden:?} depth {depth} pierce {pierce}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn document_json_keeps_the_key_order_of_a_described_node() {
+    let dom = mixed_dom();
+    let subtree = Subtree {
+        depth: -1,
+        pierce: true,
+    };
+    let json = written(&dom, "marker", subtree);
+    for ordered in [
+        r##"{"nodeId":0,"backendNodeId":0,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":"","childNodeCount":"##,
+        r#","documentURL":"https://test.example/\"q\"","baseURL":"https://test.example/\"q\"","xmlVersion":"","children":[{"#,
+        r##""nodeName":"s:use","localName":"use","nodeValue":"","childNodeCount":0,"attributes":["xlink:href","#a","xmlns","u"],"children":[],"namespaceURI":"http://www.w3.org/2000/svg"}"##,
+        r#""shadowRootType":"closed"}]"#,
+    ] {
+        assert!(json.contains(ordered), "{ordered} in {json}");
+    }
+    assert!(!json.contains("marker") && !json.contains("attributeNamespaces"));
 }

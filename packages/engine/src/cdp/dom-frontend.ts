@@ -11,6 +11,11 @@ import type { SubtreeBudgetError } from "@kitesurf/jsrpc-types/query-dom";
 import type { TargetState } from "./types.ts";
 
 export function subtreeBudgetError(cdpMethod: string, error: SubtreeBudgetError): Error {
+  // The page isolate writes this record, and an array that repeats itself takes exponential time
+  // to format.
+  for (const count of [error.nodes, error.atLeastBytes, error.budget]) {
+    if (typeof count !== "number") return new Error(`${cdpMethod}: CDP subtree budget exceeded`);
+  }
   const nodes = error.nodesAtLeast ? `at least ${error.nodes} nodes` : `${error.nodes} nodes`;
   return new Error(
     `${cdpMethod}: CDP subtree budget exceeded: ${nodes}, at least ${error.atLeastBytes} bytes, budget ${error.budget} bytes; use a smaller depth and DOM.requestChildNodes`,

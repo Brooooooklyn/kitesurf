@@ -25,7 +25,7 @@ import type {
 } from "@kitesurf/jsrpc-types/query-dom";
 import { ensureTargetDom, releasedFallbackError } from "./dom-release.ts";
 import { subtreeBudgetError } from "./dom-frontend.ts";
-import { assertDomReplyGraph } from "./dom.ts";
+import { assertDomReplyGraph, documentReplyRoot } from "./dom-reply.ts";
 
 type AxMethod = QueryDomArgs<"accessibilityTree">["method"];
 
@@ -431,7 +431,8 @@ async function readDocumentSnapshot(
     stamps.document = docRes?.readStamp;
     stamps.visibility = hiddenRes?.readStamp;
     stamps.forms = formRes?.readStamp;
-    root = (docRes?.root as DomNode | undefined) ?? null;
+    const readRoot = () => (docRes ? documentReplyRoot(docRes) : Promise.resolve(null));
+    root = (await callOrNull(ps, readRoot)) as DomNode | null;
     if (Array.isArray(formRes?.values)) values = new Map(formRes.values);
     if (Array.isArray(formRes?.checked)) checked = new Map(formRes.checked);
     if (Array.isArray(formRes?.selected)) selected = new Map(formRes.selected);
@@ -445,10 +446,10 @@ async function readDocumentSnapshot(
       const budgetError = fallbackDom.documentBudgetError(-1, true);
       if (budgetError) throw subtreeBudgetError("Accessibility.getFullAXTree", budgetError);
       root = (fallbackDom.getDocument(-1, true) as DomNode | undefined) ?? null;
+      assertDomReplyGraph(root);
     }
   }
   if (!root) return null;
-  assertDomReplyGraph(root);
   return { root, fallbackDom, usedFallback, stamps, forms: { values, checked, selected } };
 }
 

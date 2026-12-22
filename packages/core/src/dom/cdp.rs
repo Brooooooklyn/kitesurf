@@ -11,6 +11,7 @@ use blitz_traits::NodeId;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
+use crate::dom::accessibility::{ByteCount, JsonSink, write_string};
 use crate::{DomHandle, LayoutMode, NodeHandleMap};
 
 /// DFS walk collecting descendant ids (excluding `start`). Allocates
@@ -850,6 +851,199 @@ fn describe_shadow_root(
     let shadow = Subtree { depth, ..subtree };
     let root = node.attached_shadow_root_id()?;
     describe_node(doc, root, base_url, Some(shadow), node_handles)
+}
+
+/// Writes nodes as the JSON of `describe_node`, less two things no client may see: the
+/// `attributeNamespaces` sidecar and the comment that stands in for the source doctype.
+#[derive(Clone, Copy)]
+struct NodeJson<'a> {
+    doc: &'a BaseDocument,
+    base_url: &'a str,
+    /// Text of the comment to leave out; empty for none.
+    hidden_comment: &'a str,
+}
+
+impl NodeJson<'_> {
+    fn write<S: JsonSink>(
+        self,
+        out: &mut S,
+        handles: &mut NodeHandleMap,
+        node: &Node,
+        subtree: Subtree,
+    ) {
+        let id = handles.external_for(node.id()).to_string();
+        out.push_str("{\"nodeId\":");
+        out.push_str(&id);
+        out.push_str(",\"backendNodeId\":");
+        out.push_str(&id);
+        let namespace_uri = write_identity(out, node);
+
+        let below = self.child_subtree(node, subtree);
+        out.push_str(",\"childNodeCount\":");
+        out.push_str(&self.child_node_count(node, below.is_some()).to_string());
+        if let NodeData::Element(data) | NodeData::AnonymousBlock(data) = &node.data {
+            write_attributes(out, &data.attrs);
+        }
+        if matches!(node.data, NodeData::Document(_)) {
+            out.push_str(",\"documentURL\":");
+            write_string(out, self.base_url);
+            out.push_str(",\"baseURL\":");
+            write_string(out, self.base_url);
+            out.push_str(",\"xmlVersion\":\"\"");
+        }
+        if let Some(below) = below {
+            self.write_children(out, handles, node, below);
+        }
+        if let Some(root) = node
+            .attached_shadow_root_id()
+            .and_then(|id| self.doc.get_node(id))
+        {
+            let depth = if subtree.pierce { subtree.depth } else { 0 };
+            out.push_str(",\"shadowRoots\":[");
+            self.write(out, handles, root, Subtree { depth, ..subtree });
+            out.push_str("]");
+        }
+        if let NodeData::ShadowRoot(data) = &node.data {
+            out.push_str(match data.mode {
+                ShadowRootMode::Open => ",\"shadowRootType\":\"open\"",
+                ShadowRootMode::Closed => ",\"shadowRootType\":\"closed\"",
+            });
+        }
+        if let Some(uri) = namespace_uri {
+            out.push_str(",\"namespaceURI\":");
+            write_string(out, &uri);
+        }
+        out.push_str("}");
+    }
+
+    /// How children are described, or None to leave them out. Same rule as `describe_children`.
+    fn child_subtree(self, node: &Node, subtree: Subtree) -> Option<Subtree> {
+        if subtree.depth != 0 {
+            return Some(subtree.below());
+        }
+        (node.attached_shadow_root_id().is_some() || lone_text_child(self.doc, node).is_some())
+            .then_some(subtree)
+    }
+
+    fn is_hidden(self, node: &Node) -> bool {
+        !self.hidden_comment.is_empty()
+            && matches!(&node.data, NodeData::Comment { contents }
+                if contents.as_str() == self.hidden_comment)
+    }
+
+    /// The live child count, corrected for the hidden comment only where the list is sent.
+    fn child_node_count(self, node: &Node, lists_children: bool) -> usize {
+        let all = node.children().len();
+        if !lists_children || self.hidden_comment.is_empty() {
+            return all;
+        }
+        let live = node
+            .children()
+            .iter()
+            .filter_map(|id| self.doc.get_node(id));
+        let hidden = live.filter(|child| self.is_hidden(child)).count();
+        if hidden == 0 {
+            all
+        } else {
+            live_child_count(self.doc, node) - hidden
+        }
+    }
+
+    fn write_children<S: JsonSink>(
+        self,
+        out: &mut S,
+        handles: &mut NodeHandleMap,
+        node: &Node,
+        below: Subtree,
+    ) {
+        out.push_str(",\"children\":[");
+        let mut separator = "";
+        for child in node
+            .children()
+            .iter()
+            .filter_map(|id| self.doc.get_node(id))
+        {
+            if self.is_hidden(child) {
+                continue;
+            }
+            out.push_str(separator);
+            separator = ",";
+            self.write(out, handles, child, below);
+        }
+        out.push_str("]");
+    }
+}
+
+/// Writes `nodeType` to `nodeValue` and returns the namespace URI, which CDP puts last.
+fn write_identity<S: JsonSink>(out: &mut S, node: &Node) -> Option<String> {
+    let element;
+    let (node_type, name, local, value, uri) = match &node.data {
+        NodeData::Document(_) => (DOCUMENT_NODE, "#document", "", "", None),
+        NodeData::ShadowRoot(_) => (DOCUMENT_FRAGMENT_NODE, "#document-fragment", "", "", None),
+        NodeData::Comment { contents } => (COMMENT_NODE, "#comment", "", contents.as_str(), None),
+        NodeData::Text(data) => (TEXT_NODE, "#text", "", &*data.content, None),
+        NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+            element = describe_node_identity(node);
+            let uri = element.namespace_uri.clone();
+            (
+                ELEMENT_NODE,
+                element.node_name.as_str(),
+                element.local_name.as_str(),
+                "",
+                uri,
+            )
+        }
+    };
+    out.push_str(",\"nodeType\":");
+    out.push_str(&node_type.to_string());
+    out.push_str(",\"nodeName\":");
+    write_string(out, name);
+    out.push_str(",\"localName\":");
+    write_string(out, local);
+    out.push_str(",\"nodeValue\":");
+    write_string(out, value);
+    uri
+}
+
+fn write_attributes<S: JsonSink>(out: &mut S, attrs: &[Attribute]) {
+    if attrs.is_empty() {
+        return;
+    }
+    out.push_str(",\"attributes\":[");
+    for (index, attr) in attrs.iter().enumerate() {
+        if index != 0 {
+            out.push_str(",");
+        }
+        // A bare xmlns carries an empty prefix, which `qualified_name_parts` drops.
+        let prefix = attr.prefix().map(|p| p.as_ref());
+        let name = qualified_name_parts(prefix, attr.name.local.as_ref()).concat();
+        write_string(out, &name);
+        out.push_str(",");
+        write_string(out, &attr.value);
+    }
+    out.push_str("]");
+}
+
+/// The document as UTF-8 JSON. Measured first: wasm memory never shrinks, and growing one
+/// buffer to a large reply would hold up to twice its size.
+pub(crate) fn document_json(
+    doc: &BaseDocument,
+    base_url: &str,
+    hidden_comment: &str,
+    subtree: Subtree,
+    handles: &mut NodeHandleMap,
+) -> Vec<u8> {
+    let writer = NodeJson {
+        doc,
+        base_url,
+        hidden_comment,
+    };
+    let mut count = ByteCount::default();
+    writer.write(&mut count, handles, doc.root_node(), subtree);
+    let mut json = Vec::with_capacity(count.0);
+    writer.write(&mut json, handles, doc.root_node(), subtree);
+    debug_assert_eq!(json.len(), count.0);
+    json
 }
 
 #[wasm_bindgen]

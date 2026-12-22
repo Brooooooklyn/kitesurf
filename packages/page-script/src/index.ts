@@ -421,6 +421,7 @@ import { installNativeToString, markEngineFunctions } from "./native-functions.t
 
 import {
   DomHandle,
+  type OuterHtmlBytes,
   setDimsOnlyImages,
   setDarkColorScheme,
   setTtyUaCss,
@@ -6790,9 +6791,10 @@ function queryDomDocumentRead(
       const { depth, pierce } = subtreeArgs(queryArgs);
       const budgetError = pageState.dom.documentBudgetError(depth, pierce);
       if (budgetError) return { budgetError } satisfies QueryDomResult<"getDocument">;
-      const root = sanitizeCdpNodeTree(pageState.dom.getDocument(depth, pierce)) ?? undefined;
+      const doctypeMarker = pageState.sourceDoctype?.marker ?? "";
+      const bytes = pageState.dom.documentJson(depth, pierce, doctypeMarker);
       return {
-        root,
+        ...(bytes ? { json: jsonPayload(bytes) } : {}),
         ...(queryArgs.includeReadStamp === true
           ? {
               readStamp: {
@@ -6856,6 +6858,21 @@ function queryDomOuterHTML(
   }
   const bytes = dom.outerHTMLBytes(id, marker, doctype);
   return outerHtmlResult(bytes, () => bytes.nextChunk(OUTER_HTML_CHUNK_BYTES));
+}
+
+// RPC rejects a message over 32 MiB; 4 KiB is for the envelope. While a stream is read, mutations
+// can reach the client before the tree they change, so only a reply that needs one is streamed.
+const JSON_MESSAGE_MAX_BYTES = 32 * 1024 * 1024 - 4 * 1024;
+
+function jsonPayload(bytes: OuterHtmlBytes): Uint8Array | ReadableStream<Uint8Array> {
+  if (bytes.byteLength > JSON_MESSAGE_MAX_BYTES) {
+    return byteStream(bytes, () => bytes.nextChunk(OUTER_HTML_CHUNK_BYTES));
+  }
+  try {
+    return bytes.nextChunk(bytes.byteLength);
+  } finally {
+    bytes.free();
+  }
 }
 
 /** The synthetic doctype marker to strip, and the source doctype to restore, for this read. */

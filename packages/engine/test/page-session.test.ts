@@ -17,7 +17,6 @@ import type { TargetState } from "../src/cdp/types.ts";
 import { RawJsonResult } from "../src/cdp/types.ts";
 import type { PageScriptStub } from "../src/eval/page-script.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
-import type { Protocol } from "devtools-protocol";
 import { testClient } from "./client-state.ts";
 
 type StubReplies = Partial<{ [M in QueryDomMethod]: QueryDomResult<M> }>;
@@ -26,15 +25,7 @@ type StubWithTestState = PageScriptStub & {
   calls: Array<{ method: QueryDomMethod; args: QueryDomArgs<QueryDomMethod> }>;
 };
 
-const documentRoot = (nodeId: number) =>
-  ({
-    nodeId,
-    backendNodeId: nodeId,
-    nodeType: 9,
-    nodeName: "#document",
-    localName: "",
-    nodeValue: "",
-  }) satisfies Protocol.DOM.Node;
+const documentJson = (nodeId: number) => new TextEncoder().encode(JSON.stringify({ nodeId }));
 
 function makeStub(replies: StubReplies = {}) {
   const calls: StubWithTestState["calls"] = [];
@@ -71,14 +62,15 @@ function sessionFor(target: TargetState): PageSession {
 
 describe("PageSession.pin", () => {
   it("never re-resolves a retired generation across awaits", async () => {
-    const old = makeStub({ getDocument: { root: documentRoot(1) } });
-    const next = makeStub({ getDocument: { root: documentRoot(2) } });
+    const json = documentJson(1);
+    const old = makeStub({ getDocument: { json } });
+    const next = makeStub({ getDocument: { json: documentJson(2) } });
     const target = makeTarget({
       pageScript: old,
       navigateGeneration: 1,
     });
     const pinned = sessionFor(target).pin()!;
-    expect((await pinned.call.getDocument({})).root?.nodeId).toBe(1);
+    expect((await pinned.call.getDocument({})).json).toBe(json);
     target.pageScript = next;
     target.navigateGeneration = 2;
     expect(await pinned.ready()).toBeNull();
@@ -257,7 +249,7 @@ describe("PageSession.ready — the navigate window", () => {
 
   it("re-reads the stub after the gate: the one held before may be retired", async () => {
     const old = makeStub();
-    const fresh = makeStub({ getDocument: { root: documentRoot(1) } });
+    const fresh = makeStub({ getDocument: { json: documentJson(1) } });
     let publish!: () => void;
     const target = makeTarget({
       pageScript: old,

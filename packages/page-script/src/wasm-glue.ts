@@ -73,6 +73,7 @@ export declare function ks_bridge_install_desc_helpers(
 export declare function ks_bridge_ever_minted(): boolean;
 export declare function ks_snapshot_v8_intrinsics(): void;
 export { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
+export type { OuterHtmlBytes } from "../../core/pkg/kitesurf_core";
 
 export declare function ks_parse_stylesheet_structured(css: string): {
   rules: Array<{
