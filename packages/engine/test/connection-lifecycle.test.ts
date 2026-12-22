@@ -144,6 +144,22 @@ describe("handleWebSocket", () => {
     ).rejects.toThrow("host hook failed");
     expect(server.accepted).toBe(0);
   });
+
+  // workerd deflates every reply once it accepts the offer, and an empty header accepts it.
+  // scripts/workerd-config.test.mjs checks on the wire that this value declines.
+  it.each([
+    ["http://localhost:8787/devtools/browser", "identity"],
+    ["http://127.0.0.1:8787/devtools/page/kitesurf", "identity"],
+    ["http://[::1]:8787/devtools/browser", "identity"],
+    ["http://192.168.1.20:8787/devtools/browser", null],
+    ["https://kitesurf.example/devtools/browser", null],
+    ["https://localhost.example/devtools/browser", null],
+  ])("declines compression only for a loopback host: %s", async (url, extensions) => {
+    fakeServer();
+    const r = await handleWebSocket(new Request(url), {} as Env, createExecutionContext());
+    expect(r.headers.get("Sec-WebSocket-Extensions")).toBe(extensions);
+    expect(r.headers.get(SESSION_ID_HEADER)).not.toBeNull();
+  });
 });
 
 type Sent = {

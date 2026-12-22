@@ -36,7 +36,9 @@ export default {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
       server.addEventListener("message", (event) => server.send("engine " + event.data));
-      return new Response(null, { status: 101, webSocket: client });
+      // The value the engine answers a loopback client with (handleWebSocket).
+      const headers = pathname === "/decline" ? { "Sec-WebSocket-Extensions": "identity" } : {};
+      return new Response(null, { status: 101, webSocket: client, headers });
     }
     return new Response("engine " + pathname);
   },
@@ -290,5 +292,24 @@ test(
     socket.send("hello");
     const [message] = await once(socket, "message");
     assert.equal(message.data, "engine hello");
+  },
+);
+
+test(
+  "an upgrade response can decline the compression that a client offers",
+  { timeout: TEST_TIMEOUT_MS },
+  async (t) => {
+    const root = makeImage(t);
+    assert.equal(generate(root).status, 0);
+    const { base } = await serve(t, root);
+    const extensionsAt = async function (path) {
+      const socket = new WebSocket(`${base.replace("http:", "ws:")}${path}`);
+      t.after(() => socket.close());
+      await once(socket, "open");
+      return socket.extensions;
+    };
+    // Node's client offers permessage-deflate, and fails the handshake on any other extension.
+    assert.match(await extensionsAt("/devtools/browser"), /^permessage-deflate/);
+    assert.equal(await extensionsAt("/decline"), "");
   },
 );
