@@ -56,6 +56,7 @@ import { buildDispatchEnv } from "./dispatch-env.ts";
 import { markArrival } from "./arrival.ts";
 import { StyleCache } from "./style-cache.ts";
 import { makeWallClock } from "../eval/host-clock.ts";
+import { addressSpaceOf } from "../eval/private-network.ts";
 import { LocalStorage } from "../state/local-storage.ts";
 import { MemorySessionStore } from "../state/session-store.ts";
 // Wrangler generates the ambient `Env` declaration from wrangler.jsonc.
@@ -71,6 +72,11 @@ const MAX_SESSION_MS = 60 * 60_000;
 const BACKGROUND_EVENT_DRAIN_INTERVAL_MS = 200;
 const CDP_CONNECTION_ID_LENGTH = 10;
 const CDP_DEBUG_SESSION_ID_PREFIX_CHARS = 6;
+
+// Declines a client's permessage-deflate offer. workerd accepts the offer unless the response
+// names another extension, which it never sends to the client. An empty value does not decline:
+// kj reads it as unset. Deflating a screenshot takes longer than making it.
+const NO_COMPRESSION_HEADERS = { "Sec-WebSocket-Extensions": "identity" };
 
 function isRawJsonSuccess(payload: unknown): payload is CdpSuccess & { result: RawJsonResult } {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return false;
@@ -121,6 +127,9 @@ export function serializeCdpPayload(payload: unknown): string {
 /** Options read from a CDP upgrade URL. A malformed URL keeps the defaults. */
 export interface ConnectionParams {
   connectionMode: "page" | "browser";
+  // The upgrade names a loopback host, where bytes cost less than compressing them. The client
+  // chooses this name, or a proxy or tunnel does, so use it for nothing but speed.
+  loopback: boolean;
   layoutMode: "full" | "off";
   // From the `/?url=` inspector redirect: navigate without the user entering the URL.
   initialUrl: string | null;
@@ -135,6 +144,7 @@ export interface ConnectionParams {
 export function parseConnectionParams(request: Request): ConnectionParams {
   const params: ConnectionParams = {
     connectionMode: "browser",
+    loopback: false,
     layoutMode: "full",
     initialUrl: null,
     debug: false,
@@ -145,6 +155,7 @@ export function parseConnectionParams(request: Request): ConnectionParams {
   };
   try {
     const wsUrl = new URL(request.url);
+    params.loopback = addressSpaceOf(wsUrl) === "loopback";
     if (wsUrl.pathname.startsWith("/devtools/page/")) {
       params.connectionMode = "page";
     }
@@ -818,7 +829,10 @@ export async function handleWebSocket(
   return new Response(null, {
     status: 101,
     webSocket: client,
-    headers: { [SESSION_ID_HEADER]: session.id },
+    headers: {
+      [SESSION_ID_HEADER]: session.id,
+      ...(params.loopback ? NO_COMPRESSION_HEADERS : undefined),
+    },
   });
 }
 
