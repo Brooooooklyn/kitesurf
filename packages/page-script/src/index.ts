@@ -493,6 +493,7 @@ const nativeClearIframeImage = DomHandle.prototype.clearIframeImage;
 // Selector text can come from a sheet the page cannot read. Hold the prototype method so a page
 // that shadows the instance's copy (domDebug is reachable from page code) cannot answer for it.
 const nativeMatchesInSubtreeBytes = DomHandle.prototype.matchesInSubtreeBytes;
+const nativeIsArray = Array.isArray;
 
 // Bounds the pre-DCL wait for document.write'd scripts: long enough for a
 // loader's dependency chain, short enough that a dead origin can't hold DCL.
@@ -6586,7 +6587,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomOuterHTML(state, queryArgs);
       case "querySelector":
       case "querySelectorAll":
-      case "matchSelectorList":
+      case "matchSelectorLists":
         return queryDomSelectorRead(state, method, queryArgs);
       case "getAncestorElementIds":
         return queryDomAncestorElementIds(state, queryArgs);
@@ -6916,7 +6917,7 @@ const OUTER_HTML_CHUNK_BYTES = 256 * 1024;
 
 type QueryDomSelectorReadMethod = Extract<
   QueryDomMethod,
-  "querySelector" | "querySelectorAll" | "matchSelectorList"
+  "querySelector" | "querySelectorAll" | "matchSelectorLists"
 >;
 
 function queryDomSelectorRead(
@@ -6945,28 +6946,43 @@ function queryDomSelectorRead(
         return { nodeIds: [], error: String(err) } satisfies QueryDomResult<"querySelectorAll">;
       }
     }
-    case "matchSelectorList": {
-      const nodeId = numericNodeId(queryArgs);
-      if (nodeId == null) return { matches: [] } satisfies QueryDomResult<"matchSelectorList">;
-      // The list can come from a sheet the page cannot read, so it is never coerced or split by
-      // a function the page can replace.
-      const listText = queryArgs.selectorListText;
-      if (typeof listText !== "string") {
-        return { matches: [] } satisfies QueryDomResult<"matchSelectorList">;
-      }
-      const selectors = splitSelectorList(listText);
+    case "matchSelectorLists": {
+      const { nodeIds, selectorLists } = queryArgs;
       const matches: number[] = [];
-      for (let i = 0; i < selectors.length; i++) {
-        const sel = trimSelector(selectors[i]);
-        if (!sel) continue;
-        try {
-          const selectorBytes = encodeSelectorBytes(sel);
-          if (nativeApply(nativeMatchesInSubtreeBytes, pageState.dom, [nodeId, selectorBytes])) {
-            matches.push(i);
-          }
-        } catch {}
+      if (!nativeIsArray(nodeIds) || !nativeIsArray(selectorLists)) {
+        return { matches } satisfies QueryDomResult<"matchSelectorLists">;
       }
-      return { matches } satisfies QueryDomResult<"matchSelectorList">;
+      for (let l = 0; l < selectorLists.length; l++) {
+        const listText: unknown = selectorLists[l];
+        if (typeof listText === "string") {
+          matchSelectorList(pageState.dom, nodeIds, listText, l, matches);
+        }
+      }
+      return { matches } satisfies QueryDomResult<"matchSelectorLists">;
+    }
+  }
+}
+
+// The list can come from a sheet the page cannot read, so it is never coerced, stored or split by
+// a function the page can replace.
+function matchSelectorList(
+  dom: DomHandle,
+  nodeIds: unknown[],
+  listText: string,
+  listIndex: number,
+  matches: number[],
+): void {
+  const selectors = splitSelectorList(listText);
+  for (let i = 0; i < selectors.length; i++) {
+    const sel = trimSelector(selectors[i]);
+    if (!sel) continue;
+    const selectorBytes = encodeSelectorBytes(sel);
+    for (let n = 0; n < nodeIds.length; n++) {
+      try {
+        if (nativeApply(nativeMatchesInSubtreeBytes, dom, [nodeIds[n], selectorBytes])) {
+          matches.push(n, listIndex, i);
+        }
+      } catch {}
     }
   }
 }

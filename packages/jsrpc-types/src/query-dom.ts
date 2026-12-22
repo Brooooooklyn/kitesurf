@@ -343,8 +343,9 @@ export interface QueryDomMethods {
     args: { nodeId: number };
     result: { computedStyle?: Protocol.CSS.CSSComputedStyleProperty[] };
   };
-  matchSelectorList: {
-    args: { nodeId: number; selectorListText: string };
+  matchSelectorLists: {
+    args: { nodeIds: number[]; selectorLists: string[] };
+    // Flat [node index, list index, selector index] triples: most pairs match nothing.
     result: { matches?: number[] };
   };
   parseStyleSheet: {
