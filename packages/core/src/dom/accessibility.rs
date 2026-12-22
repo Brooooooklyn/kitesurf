@@ -288,20 +288,27 @@ pub(crate) fn write_number<S: JsonSink>(out: &mut S, value: f64) {
 
 pub(crate) fn write_string<S: JsonSink>(out: &mut S, value: &str) {
     out.push_str("\"");
-    // Rust strings cannot contain lone surrogates.
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0}'..='\u{1f}' => write_utf16_escape(out, ch as u16),
-            _ => out.push_str(ch.encode_utf8(&mut [0; 4])),
+    // Copy the text between escapes in one piece: a push per character dominated a large reply.
+    // Every escaped character is one ASCII byte, so each slice ends on a character boundary.
+    let mut start = 0;
+    for (at, byte) in value.bytes().enumerate() {
+        if byte >= b' ' && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        out.push_str(&value[start..at]);
+        start = at + 1;
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => write_utf16_escape(out, u16::from(byte)),
         }
     }
+    out.push_str(&value[start..]);
     out.push_str("\"");
 }
 
