@@ -35,6 +35,7 @@ import {
   type DomFrontendNodes,
   type SubtreeParams,
 } from "./dom-frontend.ts";
+import { assertDomReplyGraph, documentReplyRoot } from "./dom-reply.ts";
 import {
   outerHtmlResponse,
   registerEnsurePageScript,
@@ -339,11 +340,11 @@ async function documentRoot(
   if (ps) {
     try {
       const r = await session.call.getDocument(subtree);
-      assertDomReplyGraph(r);
       if (r.budgetError) throw subtreeBudgetError(cdpMethod, r.budgetError);
-      if (!r.root) return syntheticBlankDocument();
-      annotateIframeFrameIds(r.root, iframeFrameIdsByOwner(target));
-      return r.root;
+      const root = await documentReplyRoot(r);
+      if (!root) return syntheticBlankDocument();
+      annotateIframeFrameIds(root, iframeFrameIdsByOwner(target));
+      return root;
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
       if (!/no document loaded/i.test(msg)) throw err;
@@ -488,58 +489,6 @@ function iframeFrameIdsByOwner(target: TargetState): Map<number, string> {
   return byOwner;
 }
 
-// A DOM reply is page-shaped data the engine walks and then JSON-serializes to the CDP
-// client. Shared references make that walk exponential, so a reply must be a plain tree.
-// Each record and array counts once, so 2^20 containers is ~350k nodes: a CDP node costs
-// about three. That is tens of MiB of JSON, several times the 16 MiB document cap.
-const MAX_DOM_REPLY_CONTAINERS = 1 << 20;
-// The accessibility builder recursed once per element level and overflowed the worker
-// stack at about 1535 levels, so half of that is the largest depth with a 2x margin. JSON
-// serialization and other recursive consumers handle far less than that in practice.
-const MAX_DOM_REPLY_DEPTH = 767;
-
-function rejectDomReply(reason: string): Error {
-  return new Error(`DOM reply from the page isolate ${reason}`);
-}
-
-export function assertDomReplyGraph(root: unknown): void {
-  if (!isCdpRecord(root)) return;
-  const seen = new WeakSet<object>();
-  const stack: Array<{ node: object; depth: number }> = [{ node: root, depth: 0 }];
-  let containers = 0;
-  while (stack.length > 0) {
-    const frame = stack.pop();
-    if (!frame) continue;
-    const { node, depth } = frame;
-    if (seen.has(node)) throw rejectDomReply("repeats an object reference");
-    seen.add(node);
-    // Count each record and array once, not each of its properties or slots.
-    containers += 1;
-    if (containers > MAX_DOM_REPLY_CONTAINERS) throw rejectDomReply("is too large");
-    if (depth > MAX_DOM_REPLY_DEPTH) throw rejectDomReply("nests too deeply");
-    const isArray = Array.isArray(node);
-    let slots = 0;
-    for (const key of Reflect.ownKeys(node)) {
-      // RPC results carry symbol keys such as Symbol.dispose; JSON drops them and the engine
-      // never reads them. Array `length` is checked against the index keys below.
-      if (typeof key === "symbol") continue;
-      if (isArray && key === "length") continue;
-      if (isArray && isArrayIndexKey(key)) slots += 1;
-      const descriptor = Object.getOwnPropertyDescriptor(node, key);
-      if (!descriptor) continue;
-      if (descriptor.get !== undefined || descriptor.set !== undefined) {
-        throw rejectDomReply("has an accessor");
-      }
-      if (isCdpRecord(descriptor.value)) {
-        stack.push({ node: descriptor.value, depth: isArray ? depth : depth + 1 });
-      }
-    }
-    // Consumers visit an array once per slot (`for..of`, `JSON.stringify`), so holes cost
-    // work the record budget does not see. Builders emit dense arrays; a reply never has one.
-    if (isArray && slots !== node.length) throw rejectDomReply("has a sparse array");
-  }
-}
-
 function annotateIframeFrameIds(root: unknown, byOwner: Map<number, string>): void {
   if (byOwner.size === 0 || !isCdpRecord(root)) return;
   const visited = new WeakSet<object>();
@@ -561,11 +510,6 @@ function annotateIframeFrameIds(root: unknown, byOwner: Map<number, string>): vo
 
 function isCdpRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function isArrayIndexKey(key: string): boolean {
-  const index = Number(key);
-  return Number.isInteger(index) && index >= 0 && String(index) === key;
 }
 
 function stripAttributeNamespaceSidecars(node: unknown): void {

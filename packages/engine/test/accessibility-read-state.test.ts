@@ -32,6 +32,7 @@ const ROOT = {
   localName: "",
   nodeValue: "",
 };
+const ROOT_JSON = new TextEncoder().encode(JSON.stringify(ROOT));
 
 function stamp(before: number, after: number) {
   return { before, after, complete: true };
@@ -56,7 +57,7 @@ function pageScriptStub() {
   const requested: Array<QueryDomArgs<"accessibilityTree">> = [];
   const ps = {
     call: {
-      getDocument: async () => ({ root: ROOT, readStamp: stamp(1, 1) }),
+      getDocument: async () => ({ json: ROOT_JSON, readStamp: stamp(1, 1) }),
       accessibilityTree: async (args: QueryDomArgs<"accessibilityTree">) => {
         requested.push(args);
         return {
@@ -67,7 +68,7 @@ function pageScriptStub() {
       },
     },
     tryCall: {
-      getDocument: async () => ({ root: ROOT, readStamp: stamp(1, 1) }),
+      getDocument: async () => ({ json: ROOT_JSON, readStamp: stamp(1, 1) }),
       notRenderedNodeIds: async () => ({
         displayNone: [],
         invisible: [],
@@ -145,7 +146,7 @@ describe("accessibility read state", () => {
     let live = true;
     const ps = {
       call: {
-        getDocument: async () => ({ root: ROOT, readStamp: stamp(1, 1) }),
+        getDocument: async () => ({ json: ROOT_JSON, readStamp: stamp(1, 1) }),
         accessibilityTree: async () => {
           live = false;
           throw new Error("PageScript generation retired");

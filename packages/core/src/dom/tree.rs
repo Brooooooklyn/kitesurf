@@ -1312,6 +1312,30 @@ impl DomHandle {
         serde_wasm_bindgen::to_value(&node).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// `getDocument` as UTF-8 JSON, without comments whose text is `hidden_comment` (empty for
+    /// none). Undefined when the document is being changed, as `getDocument` returns null.
+    #[wasm_bindgen(js_name = "documentJson")]
+    pub fn document_json(
+        &self,
+        depth: i32,
+        pierce: bool,
+        hidden_comment: &str,
+    ) -> Option<OuterHtmlBytes> {
+        let doc = self.doc.try_borrow().ok()?;
+        let subtree = Subtree { depth, pierce };
+        let mut handles = self.node_handles.borrow_mut();
+        let json = crate::dom::cdp::document_json(
+            &doc,
+            &self.base_url,
+            hidden_comment,
+            subtree,
+            &mut handles,
+        );
+        drop(handles);
+        drop(doc);
+        Some(OuterHtmlBytes::from_vec(json))
+    }
+
     /// `node_id` with its children to `depth` (negative for all), as CDP describes a node.
     #[wasm_bindgen(js_name = "nodeSubtree", unchecked_return_type = "KsNodeInfo | null")]
     pub fn node_subtree(&self, node_id: u32, depth: i32, pierce: bool) -> Result<JsValue, JsError> {

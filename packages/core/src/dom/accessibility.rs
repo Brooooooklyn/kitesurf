@@ -45,10 +45,8 @@ impl JsonSink for Vec<u8> {
 }
 
 #[derive(Default)]
-#[cfg(test)]
-struct ByteCount(usize);
+pub(crate) struct ByteCount(pub(crate) usize);
 
-#[cfg(test)]
 impl JsonSink for ByteCount {
     fn push_str(&mut self, value: &str) {
         self.0 += value.len();

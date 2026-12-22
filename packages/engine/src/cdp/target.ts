@@ -29,6 +29,7 @@ import {
   GET_FLATTENED_DOCUMENT_DEPTH,
   subtreeBudgetError,
 } from "./dom-frontend.ts";
+import { documentReplyRoot } from "./dom-reply.ts";
 import { detachWebMcpSession } from "./webmcp.ts";
 import { stopSceneStreams } from "./scene-stream.ts";
 import { cancelAndRemoveTargetWheelQueues, stopAndRemoveWheelQueue } from "./wheel-queue.ts";
@@ -949,7 +950,8 @@ export const oopifSession = defineSessionMethods("oopif", {
         ? await stubQueryDom(frame.pageScript, "getDocument", subtree)
         : undefined;
       if (r?.budgetError) throw subtreeBudgetError(req.method, r.budgetError);
-      const reply: { root: Protocol.DOM.Node | null } = r?.root ? { root: r.root } : { root: null };
+      const root = r ? await documentReplyRoot(r) : null;
+      const reply: { root: Protocol.DOM.Node | null } = { root };
       // SAFETY: with no frame isolate or no document, this has always answered a null root, which
       // the protocol does not allow. The assertion keeps the reply; failing instead changes the wire.
       return reply as Protocol.DOM.GetDocumentResponse;
@@ -960,7 +962,8 @@ export const oopifSession = defineSessionMethods("oopif", {
         ? await stubQueryDom(frame.pageScript, "getDocument", subtree)
         : undefined;
       if (r?.budgetError) throw subtreeBudgetError(req.method, r.budgetError);
-      return { nodes: r?.root ? [r.root] : [] };
+      const root = r ? await documentReplyRoot(r) : null;
+      return { nodes: root ? [root] : [] };
     },
     "DOM.requestChildNodes": async ({ ctx, frame }, req) => {
       const subtree = childNodesSubtree(req.params);
